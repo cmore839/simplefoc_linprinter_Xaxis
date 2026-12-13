@@ -2,9 +2,7 @@
 #include "SimpleFOC.h"
 #include "SimpleFOCDrivers.h"
 #include "utilities/stm32math/STM32G4CORDICTrigFunctions.h"
-#include "chirp_profile.h"
 #include "communication/HWStepDirListener.h"
-#include "encoders/stm32hwencoder/STM32HWEncoder.h"
 
 // ============================================================================
 //  Mechanics / units
@@ -57,6 +55,10 @@ constexpr int ENABLE_DEBOUNCE_MS  = 5;
 // debugger and both motors follow. Set to 0 once tuning is done.
 #define LIVE_TUNING 1
 
+// Trace capture for tuning: records M1's control signals at loop rate into RAM
+// and prints them as CSV afterwards. See the serial commands in traceCommand().
+#define TRACE 1
+
 // ============================================================================
 //  Hardware
 // ============================================================================
@@ -65,14 +67,11 @@ BLDCMotor M2 = BLDCMotor(2);
 BLDCDriver3PWM DR1 = BLDCDriver3PWM(PC9,  PB4, PC7, PA9);  // M1 - Lower
 BLDCDriver3PWM DR2 = BLDCDriver3PWM(PB10, PB3, PA5, PA8);  // M2 - Upper
 Encoder E1 = Encoder(PC6, PC8, ENC_PPR);
-// STM32HWEncoder E1 = STM32HWEncoder(ENC_PPR, PA11, PA12);
 Encoder E2 = Encoder(PB1, PB2, ENC_PPR);
-// STM32HWEncoder E2 = STM32HWEncoder(ENC_PPR, PA14, PC6);
 LowsideCurrentSense CS1 = LowsideCurrentSense(0.01, 50, PA4, PA0, _NC);
 LowsideCurrentSense CS2 = LowsideCurrentSense(0.01, 50, PB0, PA1, _NC);
 HWStepDirListener SD1 = HWStepDirListener(TIM1, STEP_RAD);  // TIM1: PC0 step, PC1 dir
 LowPassFilter v_ff_filter = LowPassFilter(FF_LPF_TF);
-ChirpProfile chirp;
 
 void doA1() { E1.handleA(); }
 void doB1() { E1.handleB(); }
@@ -262,6 +261,88 @@ void tripFault(const char* why) {
   Serial.println(" mm. Toggle Klipper enable to reset.");
 }
 
+// ============================================================================
+//  Trace capture
+// ============================================================================
+#if TRACE
+constexpr int TRACE_LEN = 1500;           // 32 B each -> 48 KB of RAM
+struct TraceSample {
+  uint32_t t_us;
+  float target, ff_vel, pos, vel, vel_sp, iq_sp, iq;
+};
+TraceSample trace_buf[TRACE_LEN];
+enum class TraceState { Off, Armed, Recording, Dumping };
+TraceState trace_state = TraceState::Off;
+int trace_decim = 1;      // record every Nth loop
+int trace_n = 0, trace_dump_i = -1, trace_skip = 0;
+uint32_t trace_t0 = 0;
+
+// Serial commands (115200 baud):
+//   t      arm: start recording on the next move (first step after idle)
+//   T      start recording now (e.g. to capture standstill buzz)
+//   d<n>   record every n-th loop (d1 = every loop, d4 = 4x longer window)
+void traceCommand() {
+  if (!Serial.available()) return;
+  char c = Serial.read();
+  if (c == 't' || c == 'T') {
+    trace_n = 0;
+    trace_skip = 0;
+    trace_t0 = micros();
+    trace_state = (c == 't') ? TraceState::Armed : TraceState::Recording;
+    Serial.println(c == 't' ? "trace armed" : "trace recording");
+  } else if (c == 'd') {
+    int n = Serial.parseInt();
+    if (n >= 1) trace_decim = n;
+    Serial.print("trace decimation "); Serial.println(trace_decim);
+  }
+}
+
+inline void traceRecord(uint32_t now_us, bool move_started) {
+  if (trace_state == TraceState::Armed && move_started) {
+    trace_state = TraceState::Recording;
+    trace_t0 = now_us;
+  }
+  if (trace_state != TraceState::Recording) return;
+  if (++trace_skip < trace_decim) return;
+  trace_skip = 0;
+  TraceSample& t = trace_buf[trace_n];
+  t.t_us   = now_us - trace_t0;
+  t.target = M1.shaft_angle_sp;
+  t.ff_vel = M1.feed_forward_velocity;
+  t.pos    = M1.shaft_angle;
+  t.vel    = M1.shaft_velocity;
+  t.vel_sp = M1.shaft_velocity_sp;
+  t.iq_sp  = M1.current_sp;
+  t.iq     = M1.current.q;
+  if (++trace_n >= TRACE_LEN) { trace_state = TraceState::Dumping; trace_dump_i = -1; }
+}
+
+// Prints only what fits in the serial TX buffer, so the control loop never blocks.
+void traceDump() {
+  if (trace_state != TraceState::Dumping) return;
+  while (Serial.availableForWrite() > 100) {
+    if (trace_dump_i < 0) {
+      Serial.println("t_us,target_mm,ff_vel_mms,pos_mm,vel_mms,vel_sp_mms,iq_sp_A,iq_A");
+    } else if (trace_dump_i < TRACE_LEN) {
+      const TraceSample& t = trace_buf[trace_dump_i];
+      Serial.print(t.t_us);                    Serial.print(',');
+      Serial.print(t.target * MM_PER_RAD, 4);  Serial.print(',');
+      Serial.print(t.ff_vel * MM_PER_RAD, 2);  Serial.print(',');
+      Serial.print(t.pos    * MM_PER_RAD, 4);  Serial.print(',');
+      Serial.print(t.vel    * MM_PER_RAD, 2);  Serial.print(',');
+      Serial.print(t.vel_sp * MM_PER_RAD, 2);  Serial.print(',');
+      Serial.print(t.iq_sp, 4);                Serial.print(',');
+      Serial.println(t.iq, 4);
+    } else {
+      Serial.println("trace end");
+      trace_state = TraceState::Off;
+      return;
+    }
+    trace_dump_i++;
+  }
+}
+#endif
+
 #if LIVE_TUNING
 // Only parameters that matter after init. Driver/PWM settings, voltage_limit
 // and current_limit are consumed by init() and do nothing when changed later;
@@ -293,8 +374,6 @@ void syncTuning() {
 //  Setup
 // ============================================================================
 void setup() {
-  chirp.begin(5, 50.0, 8.0, 0.05);
-
   Serial.begin(115200);
   SimpleFOCDebug::enable();
   SimpleFOC_CORDIC_Config();
@@ -355,6 +434,11 @@ void slowTasks(uint32_t now_ms) {
     }
   }
 
+#if TRACE
+  traceCommand();
+  traceDump();
+#endif
+
   // --- Telemetry at 100 Hz ---
   if (tick % 10 == 0) {
     current1 = CS1.getPhaseCurrents();
@@ -378,6 +462,7 @@ void loop() {
 
   SD1.update();
   float target = received_angle;
+  bool was_idle = (t0 - last_step_us) > HOLD_IDLE_US;
   if (target != last_target) { last_target = target; last_step_us = t0; }
   bool idle = (t0 - last_step_us) > HOLD_IDLE_US;
 
@@ -391,6 +476,9 @@ void loop() {
   M2.loopFOC();
   M1.move(holdTarget(M1, target, idle));
   M2.move(holdTarget(M2, target, idle));
+#if TRACE
+  traceRecord(t0, was_idle && !idle);
+#endif
 
   // Time-based scheduling: the loop runs much faster while disabled, so loop
   // counters don't map to a fixed time.
