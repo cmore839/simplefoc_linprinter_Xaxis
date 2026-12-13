@@ -150,6 +150,17 @@ float Encoder::getVelocity(){
   float dt = Ts + prev_Th - Th;
   pulse_per_second = (dN != 0 && dt > Ts/2) ? dN / dt : pulse_per_second;
 
+  // No new pulse: the true speed can't be much above 1 count / Th, otherwise a
+  // pulse would have arrived. Decay the estimate toward zero instead of holding
+  // the last value for up to 100 ms. Without this, a single +-1 count flip at
+  // standstill leaves a phantom velocity in the velocity loop, which drives
+  // current, which flips the count back -> buzz.
+  if (dN == 0 && Th > 0) {
+    float max_pps = 1.0f / Th;
+    if (pulse_per_second >  max_pps) pulse_per_second =  max_pps;
+    if (pulse_per_second < -max_pps) pulse_per_second = -max_pps;
+  }
+
   // if more than 0.05f passed in between impulses
   if ( Th > 0.1f) pulse_per_second = 0;
 

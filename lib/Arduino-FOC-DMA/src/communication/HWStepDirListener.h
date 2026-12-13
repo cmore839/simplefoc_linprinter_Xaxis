@@ -19,6 +19,7 @@ class HWStepDirListener
     float getValue();
     void attach(float* pos_var, float* vel_var = nullptr);
     void update();
+    int32_t getCount() const { return count; }
 
     TIM_HandleTypeDef htim;  // Stored as an object now, not a pointer
     float counter_to_value;  
@@ -28,7 +29,8 @@ class HWStepDirListener
     volatile float* attached_velocity = nullptr; 
     
     int32_t prev_update_time;
-    int16_t prev_count; 
+    uint16_t prev_hw_count;   // last raw 16-bit timer value
+    int32_t count = 0;        // extended 32-bit step count (raw CNT wraps at +-32768 steps)
 };
 
 #endif

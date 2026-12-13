@@ -72,13 +72,13 @@ void HWStepDirListener::init() {
     // Reset timer to 0 for homing
     htim.Instance->CNT = 0; 
     
-    prev_count = 0;
+    prev_hw_count = 0;
+    count = 0;
     prev_update_time = _micros();
 }
 
 float HWStepDirListener::getValue() {
-    int16_t hw_count = (int16_t)htim.Instance->CNT; // Use object '.' not pointer '->'
-    return (float)hw_count * counter_to_value;
+    return (float)count * counter_to_value;
 }
 
 void HWStepDirListener::attach(float* pos_var, float* vel_var) {
@@ -87,22 +87,25 @@ void HWStepDirListener::attach(float* pos_var, float* vel_var) {
 }
 
 void HWStepDirListener::update() {
-    int16_t current_count = (int16_t)htim.Instance->CNT;
+    uint16_t hw_count = (uint16_t)htim.Instance->CNT;
     int32_t current_time = _micros();
 
+    // Signed 16-bit difference handles timer wrap, as long as update() runs
+    // more often than 32768 steps (it runs every loop).
+    int16_t delta_steps = (int16_t)(hw_count - prev_hw_count);
+    count += delta_steps;
+
     if (attached_position) {
-        *attached_position = (float)current_count * counter_to_value;
+        *attached_position = (float)count * counter_to_value;
     }
 
     if (attached_velocity) {
         int32_t dt_micros = current_time - prev_update_time;
         if (dt_micros > 0) {
-            int16_t delta_steps = current_count - prev_count; 
-            float delta_pos = (float)delta_steps * counter_to_value;
-            *attached_velocity = delta_pos / ((float)dt_micros * 1e-6f);
+            *attached_velocity = ((float)delta_steps * counter_to_value) / ((float)dt_micros * 1e-6f);
         }
     }
 
-    prev_count = current_count;
+    prev_hw_count = hw_count;
     prev_update_time = current_time;
 }

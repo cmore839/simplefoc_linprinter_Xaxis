@@ -3,368 +3,403 @@
 #include "SimpleFOCDrivers.h"
 #include "utilities/stm32math/STM32G4CORDICTrigFunctions.h"
 #include "chirp_profile.h"
-#include "communication/HWStepDirListener.h" // Your new hardware listener class
+#include "communication/HWStepDirListener.h"
 #include "encoders/stm32hwencoder/STM32HWEncoder.h"
 
-// ==============================================================================
-// 2. SIMPLE FOC SETUP & VARIABLES
-// ==============================================================================
+// ============================================================================
+//  Mechanics / units
+// ============================================================================
+constexpr int   ENC_PPR       = 1110;
+constexpr float RAD_PER_COUNT = _2PI / (4.0f * ENC_PPR);   // quadrature: 4440 counts per "rev"
+constexpr float MM_PER_RAD    = 40.0f / _PI;               // 12.732395 mm/rad
+constexpr float STEP_RAD      = 0.0014f;                   // rad per Klipper step
 
-// Motor & Encoder Setup
-BLDCMotor M1 = BLDCMotor(2); 
+// ============================================================================
+//  Tuning
+// ============================================================================
+constexpr float SUPPLY_VOLTAGE    = 31.0f;
+constexpr long  PWM_FREQ          = 20000;
+constexpr float PHASE_RESISTANCE  = 6.80f;
+constexpr float D_INDUCTANCE      = 2.40e-3f;
+constexpr float Q_INDUCTANCE      = 3.30e-3f;
+constexpr float CURRENT_BANDWIDTH = 330.0f * 0.9f;          // Hz
+constexpr float CURRENT_LIMIT     = 3.0f;                   // A
+constexpr float VELOCITY_LIMIT    = 999.0f;                 // rad/s
+constexpr float VEL_P             = 0.0858f * 0.9f;         // 164 Hz bandwidth
+constexpr float VEL_LPF_TF        = 1.0f / (820.0f * 0.9f);
+constexpr float ANGLE_P           = 550.0f * 0.9f;
+constexpr float FF_LPF_TF         = 0.002f;                 // feed-forward velocity filter
+
+// Fixed for this axis (Y axis is CCW). Alignment verifies it every boot.
+const Direction SENSOR_DIRECTION  = Direction::CW;
+
+// Alignment
+constexpr float ALIGN_VOLTAGE     = 12.0f;
+constexpr float ALIGN_VOLTAGE_MAX = 16.0f;
+constexpr int   ALIGN_ATTEMPTS    = 3;
+constexpr float ALIGN_CHECK_TOL   = 0.5f;                   // rad electrical
+
+// Standstill hold: once Klipper stops stepping, position errors inside this
+// band are treated as zero so the loop doesn't chase single encoder counts.
+constexpr float HOLD_DEADBAND     = 1.5f * RAD_PER_COUNT;   // +-1 count
+constexpr uint32_t HOLD_IDLE_US   = 20000;                  // no steps for 20 ms -> idle
+
+// Following error
+constexpr float    HARD_ERROR_MM    = 50.0f;  // trips immediately
+constexpr float    SLOW_ERROR_MM    = 5.0f;   // trips if it persists...
+constexpr uint32_t SLOW_ERROR_MS    = 2000;   // ...this long
+
+// Klipper enable
+const int     PIN_KLIPPER_EN      = PB7;
+constexpr int ENABLE_DEBOUNCE_MS  = 5;
+
+// Copies M1's live-tunable gains to M2 at 10 Hz, so you can tweak M1 from the
+// debugger and both motors follow. Set to 0 once tuning is done.
+#define LIVE_TUNING 1
+
+// ============================================================================
+//  Hardware
+// ============================================================================
+BLDCMotor M1 = BLDCMotor(2);   // Probably leave as 2 for every linear motor combo
 BLDCMotor M2 = BLDCMotor(2);
-BLDCDriver3PWM DR1 = BLDCDriver3PWM(PC9, PB4, PC7, PA9); //M1 - Lower
-BLDCDriver3PWM DR2 = BLDCDriver3PWM(PB10, PB3, PA5, PA8); //M2 - Upper
-Encoder E1 = Encoder(PC6, PC8, 1110); 
-// STM32HWEncoder E1 = STM32HWEncoder(1110, PA11, PA12); 
-Encoder E2 = Encoder(PB1, PB2, 1110); 
-// STM32HWEncoder E2 = STM32HWEncoder(1110, PA14, PC6); 
-void doA1(){E1.handleA();}
-void doB1(){E1.handleB();}
-void doA2(){E2.handleA();}
-void doB2(){E2.handleB();}
-
-// Variables
-PhaseCurrent_s current1;
-PhaseCurrent_s current2;
-float received_angle = 0; 
-float actual_distance1_mm = 0;
-float actual_distance2_mm = 0;
-float set_distance_mm = 0;
-float actual_distance1_velocity = 0;
-float actual_distance2_velocity = 0;
-float position_error1 = 0;
-float position_error2 = 0;
-float received_velocity = 0.0f;
-float Aset_velocity = 0.0f;
-float loop_count = 0;
-unsigned long start;
-unsigned long finish;
-unsigned long looptime;
-int loopcounter = 0;
-int followerrorcount = 0;
-int loopiter = 10;
-int t = 0;
-int enableKLIP = 0;
-int enablecount = 0;
-int enablelatch = 0;
-int startupcount = 0;
-unsigned int timestamp = micros();
-float E1_angle_temp = 0.0;
-float E2_angle_temp = 0.0;
-
-unsigned long error_timer_start_1 = 0;
-bool error_active_1 = false;
-unsigned long error_timer_start_2 = 0;
-bool error_active_2 = false;
-const unsigned long ERROR_TIMEOUT_MS = 2000; 
-const float SLOW_ERROR_LIMIT = 5.0; 
-
-float phase_resistance = 6.80;
-float d_phase_inductance = 2.40/1000;
-float q_phase_inductance = 3.30/1000;
-float motor_enable_offset = 0.0f;
-float current_bandwidth = 330*0.9; 
-float Apos_ref = 0.0f;
-float enable_signal = 0.0;
-
+BLDCDriver3PWM DR1 = BLDCDriver3PWM(PC9,  PB4, PC7, PA9);  // M1 - Lower
+BLDCDriver3PWM DR2 = BLDCDriver3PWM(PB10, PB3, PA5, PA8);  // M2 - Upper
+Encoder E1 = Encoder(PC6, PC8, ENC_PPR);
+// STM32HWEncoder E1 = STM32HWEncoder(ENC_PPR, PA11, PA12);
+Encoder E2 = Encoder(PB1, PB2, ENC_PPR);
+// STM32HWEncoder E2 = STM32HWEncoder(ENC_PPR, PA14, PC6);
+LowsideCurrentSense CS1 = LowsideCurrentSense(0.01, 50, PA4, PA0, _NC);
+LowsideCurrentSense CS2 = LowsideCurrentSense(0.01, 50, PB0, PA1, _NC);
+HWStepDirListener SD1 = HWStepDirListener(TIM1, STEP_RAD);  // TIM1: PC0 step, PC1 dir
+LowPassFilter v_ff_filter = LowPassFilter(FF_LPF_TF);
 ChirpProfile chirp;
 
-// Inline sense and Hardware Step/Dir
-LowsideCurrentSense CS1  = LowsideCurrentSense(0.01, 50, PA4, PA0, _NC);
-LowsideCurrentSense CS2  = LowsideCurrentSense(0.01, 50, PB0, PA1, _NC);
+void doA1() { E1.handleA(); }
+void doB1() { E1.handleB(); }
+void doA2() { E2.handleA(); }
+void doB2() { E2.handleB(); }
 
-// Hardware Listener Object (Linked to TIM1)
-HWStepDirListener SD1 = HWStepDirListener(TIM1, 0.0014);
+// ============================================================================
+//  State
+// ============================================================================
+float received_angle = 0;
+float received_velocity = 0;
 
-// Low pass filter for the feedforward velocity (2ms time constant)
-LowPassFilter v_ff_filter = LowPassFilter(0.002);
+bool axis_ok      = false;  // both motors aligned
+bool axis_enabled = false;
+bool fault        = false;  // following-error trip; cleared by Klipper disabling the axis
 
-void startup(){
-  while (startupcount < 3000000){
-    received_angle = (M1.shaft_angle + M2.shaft_angle) / 2.0;
-    startupcount = micros();
-    M1.velocity_limit = 6;
-    M2.velocity_limit = 6;
-    M1.loopFOC();
-    M2.loopFOC();
-    M1.move(0);
-    M2.move(0);
-    M1.sensor_offset = M1.sensor_direction * M1.sensor->getAngle();
-    M2.sensor_offset = M2.sensor_direction * M2.sensor->getAngle();
-  }
-  M1.velocity_limit = 999;
-  M2.velocity_limit = 999; 
-  M1.disable();
-  M2.disable();
+float    last_target  = 0;
+uint32_t last_step_us = 0;
+uint32_t slow_err_since_ms = 0;
+
+// Telemetry (watch in the debugger; updated at 100 Hz)
+PhaseCurrent_s current1, current2;
+float set_distance_mm = 0;
+float actual_distance1_mm = 0, actual_distance2_mm = 0;
+float actual_distance1_velocity = 0, actual_distance2_velocity = 0;
+float position_error1 = 0, position_error2 = 0;
+float ff_velocity = 0;
+uint32_t looptime = 0;   // us for one pass of the control loop
+uint32_t loop_hz  = 0;
+
+// ============================================================================
+//  Helpers
+// ============================================================================
+void configureMotor(BLDCMotor& M, BLDCDriver3PWM& DR, LowsideCurrentSense& CS,
+                    Encoder& E, void (*isrA)(), void (*isrB)()) {
+  E.quadrature = Quadrature::ON;
+  E.min_elapsed_time = 0.000050f;   // 20 kHz sensor update
+  E.init();
+  E.enableInterrupts(isrA, isrB);
+  M.linkSensor(&E);
+
+  DR.pwm_frequency = PWM_FREQ;
+  DR.voltage_power_supply = SUPPLY_VOLTAGE;
+  DR.init();
+
+  M.voltage_limit = SUPPLY_VOLTAGE;
+  M.current_limit = CURRENT_LIMIT;
+  M.velocity_limit = VELOCITY_LIMIT;
+  M.voltage_sensor_align = ALIGN_VOLTAGE;
+
+  M.PID_velocity.P = VEL_P;
+  M.PID_velocity.I = 0;
+  M.PID_velocity.D = 0;
+  M.PID_velocity.output_ramp = 0;
+  M.LPF_velocity.Tf = VEL_LPF_TF;
+
+  M.P_angle.P = ANGLE_P;
+  M.P_angle.I = 0;
+  M.P_angle.D = 0;
+  M.P_angle.output_ramp = 0;
+  M.LPF_angle.Tf = 0;
+
+  // current loop, pole-zero cancellation tuning
+  M.PID_current_q.P = Q_INDUCTANCE * CURRENT_BANDWIDTH * _2PI;
+  M.PID_current_q.I = M.PID_current_q.P * PHASE_RESISTANCE / Q_INDUCTANCE;
+  M.PID_current_d.P = D_INDUCTANCE * CURRENT_BANDWIDTH * _2PI;
+  M.PID_current_d.I = M.PID_current_d.P * PHASE_RESISTANCE / D_INDUCTANCE;
+  M.LPF_current_q.Tf = 1.0f / (5.0f * CURRENT_BANDWIDTH);
+  M.LPF_current_d.Tf = 1.0f / (5.0f * CURRENT_BANDWIDTH);
+  M.motion_downsample = 0;
+  M.sensor_direction = SENSOR_DIRECTION;
+
+  CS.linkDriver(&DR);
+  M.linkDriver(&DR);
+  CS.skip_align = false;
+  CS.init();
+  CS.gain_a *= -1;
+  M.linkCurrentSense(&CS);
+
+  M.foc_modulation    = FOCModulationType::SpaceVectorPWM;
+  M.controller        = MotionControlType::angle;
+  M.torque_controller = TorqueControlType::foc_current;
+  M.init();   // leaves the driver enabled
 }
 
+// After initFOC, push the mover 90 deg electrical forward and confirm the
+// calibrated electrical angle agrees. Catches a bad zero angle (mover didn't
+// move during the hold) and a wrong SENSOR_DIRECTION.
+bool verifyAlignment(BLDCMotor& M, float v) {
+  // setPhaseVoltage(v, 0, 3PI/2) defines electrical 0, so holding at 0 (= 3PI/2 + PI/2)
+  // should read back as PI/2.
+  // Re-lock first (current-sense alignment moved the mover), using the same
+  // two-step approach so we never start from the zero-torque point.
+  M.setPhaseVoltage(v, 0, _PI);
+  delay(200);
+  M.setPhaseVoltage(v, 0, _3PI_2);
+  delay(200);
+  M.setPhaseVoltage(v, 0, 0);
+  delay(300);
+  M.sensor->update();
+  float err = _normalizeAngle(M.electricalAngle() - _PI_2 + _PI) - _PI;   // wrap to [-PI, PI)
+  // return to the alignment position and release
+  M.setPhaseVoltage(v, 0, _3PI_2);
+  delay(200);
+  M.setPhaseVoltage(0, 0, 0);
+  if (fabsf(err) > ALIGN_CHECK_TOL) {
+    Serial.print("   check failed, electrical error (rad): ");
+    Serial.println(err);
+    return false;
+  }
+  return true;
+}
+
+// initFOC() with pre-positioning, a sanity check and retries.
+//
+// With sensor_direction fixed, initFOC only does a 700 ms hold at 3PI/2
+// electrical and takes whatever the encoder reads as zero. If the mover sits
+// ~180 deg from that vector, it gets ~zero force, stays put, and zero_electric_angle
+// comes out wrong. Pulling it first to PI and then to 3PI/2 guarantees one of
+// the two steps has full torque, so it's always locked on before initFOC reads it.
+bool alignMotor(BLDCMotor& M, const char* name) {
+  float v = ALIGN_VOLTAGE;
+  for (int attempt = 1; attempt <= ALIGN_ATTEMPTS; attempt++) {
+    M.enable();                       // initFOC() disables the motor on failure
+    M.setPhaseVoltage(v, 0, _PI);
+    delay(250);
+    M.setPhaseVoltage(v, 0, _3PI_2);
+    delay(250);
+
+    M.sensor_direction     = SENSOR_DIRECTION;
+    M.zero_electric_angle  = NOT_SET;
+    M.voltage_sensor_align = v;
+    if (M.initFOC() && verifyAlignment(M, v)) {
+      Serial.print("***"); Serial.print(name); Serial.print(" aligned, attempt ");
+      Serial.print(attempt); Serial.print(", "); Serial.print(v); Serial.println(" V***");
+      return true;
+    }
+    Serial.print("***"); Serial.print(name); Serial.print(" align attempt ");
+    Serial.print(attempt); Serial.println(" failed***");
+    v = fminf(v * 1.25f, ALIGN_VOLTAGE_MAX);
+  }
+  Serial.println("   (if the check fails every time, SENSOR_DIRECTION is probably wrong)");
+  return false;
+}
+
+// Re-reference a motor so "where it is now" == "where Klipper thinks it is".
+// sensor_offset only shifts shaft_angle; commutation uses the raw sensor angle,
+// so this is safe at any time.
+void rebase(BLDCMotor& M, float target) {
+  M.sensor->update();
+  float raw = M.sensor_direction * M.sensor->getAngle();
+  M.sensor_offset = raw - target;
+  M.shaft_angle   = target;
+}
+
+// Position fed to move(). While Klipper is idle, an error inside the deadband
+// is replaced by "you're already there", so the loop doesn't chase a single
+// encoder count back and forth.
+inline float holdTarget(BLDCMotor& M, float target, bool idle) {
+  if (!idle) return target;
+  float pos = M.sensor_direction * M.sensor->getAngle() - M.sensor_offset;  // fresh, after loopFOC's update()
+  return (fabsf(target - pos) < HOLD_DEADBAND) ? pos : target;
+}
+
+void enableAxis() {
+  SD1.update();
+  rebase(M1, received_angle);
+  rebase(M2, received_angle);
+  M1.enable();   // enable() also resets all PIDs
+  M2.enable();
+  slow_err_since_ms = 0;
+  axis_enabled = true;
+}
+
+void disableAxis() {
+  M1.disable();
+  M2.disable();
+  axis_enabled = false;
+}
+
+void tripFault(const char* why) {
+  disableAxis();
+  fault = true;
+  Serial.print("CRITICAL: "); Serial.print(why);
+  Serial.print(" M1 err "); Serial.print(position_error1);
+  Serial.print(" mm, M2 err "); Serial.print(position_error2);
+  Serial.println(" mm. Toggle Klipper enable to reset.");
+}
+
+#if LIVE_TUNING
+// Only parameters that matter after init. Driver/PWM settings, voltage_limit
+// and current_limit are consumed by init() and do nothing when changed later;
+// the runtime current limit lives in PID_velocity.limit.
+void syncTuning() {
+  M2.velocity_limit = M1.velocity_limit;
+  M2.P_angle.P = M1.P_angle.P;
+  M2.P_angle.I = M1.P_angle.I;
+  M2.P_angle.D = M1.P_angle.D;
+  M2.P_angle.output_ramp = M1.P_angle.output_ramp;
+  M2.LPF_angle.Tf = M1.LPF_angle.Tf;
+  M2.PID_velocity.P = M1.PID_velocity.P;
+  M2.PID_velocity.I = M1.PID_velocity.I;
+  M2.PID_velocity.D = M1.PID_velocity.D;
+  M2.PID_velocity.limit = M1.PID_velocity.limit;
+  M2.PID_velocity.output_ramp = M1.PID_velocity.output_ramp;
+  M2.LPF_velocity.Tf = M1.LPF_velocity.Tf;
+  M2.PID_current_q.P = M1.PID_current_q.P;
+  M2.PID_current_q.I = M1.PID_current_q.I;
+  M2.PID_current_d.P = M1.PID_current_d.P;
+  M2.PID_current_d.I = M1.PID_current_d.I;
+  M2.LPF_current_q.Tf = M1.LPF_current_q.Tf;
+  M2.LPF_current_d.Tf = M1.LPF_current_d.Tf;
+  M2.motion_downsample = M1.motion_downsample;
+}
+#endif
+
+// ============================================================================
+//  Setup
+// ============================================================================
 void setup() {
-  chirp.begin(5, 50.0, 8.0, 0.05);  
+  chirp.begin(5, 50.0, 8.0, 0.05);
 
   Serial.begin(115200);
   SimpleFOCDebug::enable();
   SimpleFOC_CORDIC_Config();
 
-  //Motor 1
-  E1.quadrature = Quadrature::ON;
-  E1.init();
-  E1.enableInterrupts(doA1, doB1);
-  E2.quadrature = Quadrature::ON;
-  E2.init();
-  E2.enableInterrupts(doA2, doB2);
-  M1.linkSensor(&E1);
+  configureMotor(M1, DR1, CS1, E1, doA1, doB1);
+  configureMotor(M2, DR2, CS2, E2, doA2, doB2);
+  // Keep the other motor off while one aligns, so its shorted windings don't
+  // add drag if the two movers share a carriage.
+  M2.disable();
+  bool ok1 = alignMotor(M1, "M1");
+  M1.disable();
+  bool ok2 = alignMotor(M2, "M2");
+  M2.disable();
+  axis_ok = ok1 && ok2;
+  if (!axis_ok) Serial.println("***ALIGNMENT FAILED - axis will not enable***");
 
-  // setting the limits
-  M1.velocity_limit = 99999;
-  M1.voltage_limit = 31;
-  M1.current_limit = 3.0;
-  DR1.pwm_frequency = 20000;
-  DR1.voltage_power_supply = M1.voltage_limit;
-  M1.voltage_sensor_align = 12;
-  E1.min_elapsed_time = 0.000050; //20kHz sensor update
-
-  // velocity PID controller parameters
-  M1.PID_velocity.P = 0.0858*0.9; //164Hz Bandwidth
-  M1.PID_velocity.I = 0;//
-  M1.PID_velocity.D = 0;
-  M1.PID_velocity.output_ramp = 0;
-  M1.LPF_velocity.Tf = (1/(820.0*0.9));
-   
-  // angle PID controller 
-  M1.P_angle.P = 550.0*0.9;
-  M1.P_angle.I = 0;
-  M1.P_angle.D = 0;
-  M1.P_angle.output_ramp = 0;
-  M1.LPF_angle.Tf = 0;
-
-  // foc current control parameters
-  M1.PID_current_q.P = q_phase_inductance*current_bandwidth*_2PI;
-  M1.PID_current_q.I= M1.PID_current_q.P*phase_resistance/q_phase_inductance;
-  M1.PID_current_d.P= d_phase_inductance*current_bandwidth*_2PI;
-  M1.PID_current_d.I = M1.PID_current_d.P*phase_resistance/d_phase_inductance;
-  M1.LPF_current_q.Tf = 1/(5.0*current_bandwidth); 
-  M1.LPF_current_d.Tf = 1/(5.0*current_bandwidth);
-  M1.motion_downsample = 0; // - times (default 0 - disabled)
-  //M1.sensor_direction = Direction::CCW; //Y Axis
-  M1.sensor_direction = Direction::CW; //X Axis
-
-  // init
-  DR1.init();
-  CS1.linkDriver(&DR1);
-  M1.linkDriver(&DR1);
-  CS1.skip_align = false; //true to skip current sense alignment
-  CS1.init();
-  CS1.gain_a *= -1;
-  M1.linkCurrentSense(&CS1);
-  M1.foc_modulation = FOCModulationType::SpaceVectorPWM;
-  M1.controller = MotionControlType::angle;
-  M1.torque_controller = TorqueControlType::foc_current;
-
-  M1.init();
-  M1.initFOC(); //skip for open loop
-  Serial.println("***M1 Init***");
-  delay(1000);
-
-  //Motor 2
-  M2.linkSensor(&E2);
-
-  // setting the limits
-  M2.velocity_limit = M1.velocity_limit;
-  M2.voltage_limit = M1.voltage_limit;
-  M2.current_limit = M1.current_limit;
-  M2.voltage_sensor_align = M1.voltage_sensor_align;
-  DR2.pwm_frequency = DR1.pwm_frequency;
-  DR2.voltage_power_supply = DR1.voltage_power_supply;
-  E2.min_elapsed_time = E1.min_elapsed_time;
-
-  // velocity PID controller parameters
-  M2.PID_velocity.P = M1.PID_velocity.P;
-  M2.PID_velocity.I = M1.PID_velocity.I;
-  M2.PID_velocity.D = M1.PID_velocity.D;
-  M2.PID_velocity.output_ramp = M1.PID_velocity.output_ramp;
-  M2.LPF_velocity.Tf = M1.LPF_velocity.Tf;
-   
-  // angle PID controller 
-  M2.P_angle.P = M1.P_angle.P;
-  M2.P_angle.I = M1.P_angle.I;
-  M2.P_angle.D = M1.P_angle.D; 
-  M2.P_angle.output_ramp = 0;
-  M2.LPF_angle.Tf = M1.LPF_angle.Tf;
-
-  // foc current control parameters
-  M2.PID_current_q.P = M1.PID_current_q.P;
-  M2.PID_current_q.I= M1.PID_current_q.I;
-  M2.PID_current_d.P= M1.PID_current_d.P;
-  M2.PID_current_d.I = M1.PID_current_d.I;
-  M2.LPF_current_q.Tf = M1.LPF_current_q.Tf; 
-  M2.LPF_current_d.Tf = M1.LPF_current_d.Tf; 
-  M2.motion_downsample = M1.motion_downsample;
-  M2.sensor_direction = M1.sensor_direction;
-
-  // init
-  DR2.init();
-  CS2.linkDriver(&DR2);
-  M2.linkDriver(&DR2);
-  CS2.skip_align = false; //true to skip current sense alignment
-  CS2.init();
-  CS2.gain_a *= -1;
-  M2.linkCurrentSense(&CS2);
-  M2.foc_modulation = FOCModulationType::SpaceVectorPWM;
-  M2.controller = MotionControlType::angle;
-  M2.torque_controller = TorqueControlType::foc_current;
-  M2.init();
-  M2.initFOC(); //skip for open loop
-  Serial.println("***M2 Init***");
-  delay(1000);
-
-  // Hardware Step/Dir initialization
-  SD1.init(); 
+  SD1.init();
   SD1.attach(&received_angle, &received_velocity);
-  
-  pinMode(PB7, INPUT); // X axis klipper enable pin
-  startup();
+  pinMode(PIN_KLIPPER_EN, INPUT);
+  last_step_us = micros();
 }
 
-void loop() {
-  
-  // Update hardware listener (replaces the interrupt handle)
-  SD1.update();
+// ============================================================================
+//  Slow tasks (1 kHz): enable pin, following error, telemetry
+// ============================================================================
+void slowTasks(uint32_t now_ms) {
+  static int en_stable = 0;
+  static bool en_last = false;
+  static uint32_t tick = 0;
+  tick++;
 
-  // X axis klipper enable
-  if (enablecount == 1000){
-    if (enableKLIP == 0){
-      M1.disable();
-      M2.disable();
-      enablelatch = 0;
-      error_active_1 = false;
-      error_active_2 = false;
+  // --- Klipper enable, debounced ---
+  bool en = digitalRead(PIN_KLIPPER_EN);
+  en_stable = (en == en_last) ? en_stable + 1 : 0;
+  en_last = en;
+  if (en_stable == ENABLE_DEBOUNCE_MS) {
+    if (!en) {
+      if (axis_enabled) disableAxis();
+      fault = false;
+    } else if (!axis_enabled && axis_ok && !fault) {
+      enableAxis();
     }
-    if (enableKLIP == 1 && enablelatch == 0){
-      M1.enable();
-      M2.enable();
-      enablelatch = 1;
+  }
+
+  // --- Following error ---
+  set_distance_mm = received_angle * MM_PER_RAD;
+  position_error1 = set_distance_mm - M1.shaft_angle * MM_PER_RAD;
+  position_error2 = set_distance_mm - M2.shaft_angle * MM_PER_RAD;
+  if (axis_enabled) {
+    float worst = fmaxf(fabsf(position_error1), fabsf(position_error2));
+    if (worst > HARD_ERROR_MM) {
+      tripFault("Hard following error.");
+    } else if (worst > SLOW_ERROR_MM) {
+      if (!slow_err_since_ms) slow_err_since_ms = now_ms;
+      else if (now_ms - slow_err_since_ms > SLOW_ERROR_MS) tripFault("Timed following error.");
+    } else {
+      slow_err_since_ms = 0;
     }
-    enablecount = 0;
-  }
-  
-  // Loop time start
-  if (loopcounter == loopiter){
-    start = micros();
   }
 
-  if (enableKLIP == 1){
-    // Apply low-pass filter to finite-differenced velocity 
-    float filtered_velocity = v_ff_filter(received_velocity);
-    
-    M1.feed_forward_velocity = filtered_velocity;
-    M2.feed_forward_velocity = filtered_velocity;
-    M1.loopFOC();
-    M2.loopFOC();
-    M1.move(received_angle);
-    M2.move(received_angle);
-  }
-
-  // --- CALCULATION AND SAFETY BLOCK ---
-  // Runs every 'loopiter' (approx every 10 loops)
-  if (loopcounter == loopiter){
-    finish = micros();
-    looptime = (finish - start);
-    
-    // update currents
+  // --- Telemetry at 100 Hz ---
+  if (tick % 10 == 0) {
     current1 = CS1.getPhaseCurrents();
     current2 = CS2.getPhaseCurrents();
-    
-    // update positions
-    set_distance_mm = received_angle * 12.732395;
-    actual_distance1_mm = M1.shaft_angle * 12.732395;
-    actual_distance1_velocity = M1.shaft_velocity * 12.732395;
-    actual_distance2_mm = M2.shaft_angle * 12.732395;
-    actual_distance2_velocity = M2.shaft_velocity * 12.732395;
-    
-    // Errors calculated here
-    position_error1 = set_distance_mm - actual_distance1_mm;
-    position_error2 = set_distance_mm - actual_distance2_mm;
-
-    if (enableKLIP == 1) { 
-        // 1. HARD FAULT (Immediate Kill > 50mm)
-        if (abs(position_error1) > 50.0 || abs(position_error2) > 50.0) {
-            M1.disable();
-            M2.disable();
-            Serial.println("CRITICAL: Hard Following Error Exceeded! System Halted.");
-            while(1); 
-        }
-
-        // 2. TIMED "SLOW" FOLLOWING ERROR (Motor 1)
-        if (abs(position_error1) > SLOW_ERROR_LIMIT) {
-            if (!error_active_1) {
-                // Error just started, start the clock
-                error_timer_start_1 = millis();
-                error_active_1 = true;
-            } else if (millis() - error_timer_start_1 > ERROR_TIMEOUT_MS) {
-                // Timer exceeded 2 seconds
-                M1.disable();
-                M2.disable();
-                Serial.println("CRITICAL: Mot 1 Timed Following Error! System Halted.");
-                while(1);
-            }
-        } else {
-            // Error is within limits, reset timer flag
-            error_active_1 = false;
-        }
-
-        // 3. TIMED "SLOW" FOLLOWING ERROR (Motor 2)
-        if (abs(position_error2) > SLOW_ERROR_LIMIT) {
-            if (!error_active_2) {
-                error_timer_start_2 = millis();
-                error_active_2 = true;
-            } else if (millis() - error_timer_start_2 > ERROR_TIMEOUT_MS) {
-                M1.disable();
-                M2.disable();
-                Serial.println("CRITICAL: Mot 2 Timed Following Error! System Halted.");
-                while(1);
-            }
-        } else {
-            error_active_2 = false;
-        }
-    }
-    // ----------------------------------
-    //Re apply global vars for M1 & M2
-    M2.velocity_limit = M1.velocity_limit;
-    M2.voltage_limit = M1.voltage_limit;
-    M2.current_limit = M1.current_limit;
-    M2.voltage_sensor_align = M1.voltage_sensor_align;
-    DR2.pwm_frequency = DR1.pwm_frequency;
-    DR2.voltage_power_supply = DR1.voltage_power_supply;
-    E2.min_elapsed_time = E1.min_elapsed_time;
-    M2.PID_velocity.P = M1.PID_velocity.P;
-    M2.PID_velocity.I = M1.PID_velocity.I;
-    M2.PID_velocity.D = M1.PID_velocity.D;
-    M2.PID_velocity.output_ramp = M1.PID_velocity.output_ramp;
-    M2.LPF_velocity.Tf = M1.LPF_velocity.Tf;
-    M2.P_angle.P = M1.P_angle.P;
-    M2.P_angle.I = M1.P_angle.I;
-    M2.P_angle.D = M1.P_angle.D; 
-    M2.P_angle.output_ramp = 0;
-    M2.LPF_angle.Tf = M1.LPF_angle.Tf;
-    M2.PID_current_q.P = M1.PID_current_q.P;
-    M2.PID_current_q.I= M1.PID_current_q.I;
-    M2.PID_current_d.P= M1.PID_current_d.P;
-    M2.PID_current_d.I = M1.PID_current_d.I;
-    M2.LPF_current_q.Tf = M1.LPF_current_q.Tf; 
-    M2.LPF_current_d.Tf = M1.LPF_current_d.Tf; 
-    M2.motion_downsample = M1.motion_downsample;
-    E1.update();
-    E2.update();
-    E1_angle_temp = E1.getSensorAngle();
-    E2_angle_temp = E2.getSensorAngle();
-    
-    //Read klipper enable pin X Axis
-    enableKLIP = digitalRead(PB7);
-    loopcounter = 0;
+    actual_distance1_mm = M1.shaft_angle * MM_PER_RAD;
+    actual_distance2_mm = M2.shaft_angle * MM_PER_RAD;
+    actual_distance1_velocity = M1.shaft_velocity * MM_PER_RAD;
+    actual_distance2_velocity = M2.shaft_velocity * MM_PER_RAD;
+#if LIVE_TUNING
+    if (tick % 100 == 0) syncTuning();
+#endif
   }
+}
 
-  followerrorcount++;
-  loopcounter++;
-  enablecount++;
+// ============================================================================
+//  Loop
+// ============================================================================
+void loop() {
+  static uint32_t last_ms = 0, loops = 0, rate_ms = 0;
+  uint32_t t0 = micros();
+
+  SD1.update();
+  float target = received_angle;
+  if (target != last_target) { last_target = target; last_step_us = t0; }
+  bool idle = (t0 - last_step_us) > HOLD_IDLE_US;
+
+  ff_velocity = v_ff_filter(received_velocity);
+  M1.feed_forward_velocity = ff_velocity;
+  M2.feed_forward_velocity = ff_velocity;
+
+  // Always run: when disabled these just update the sensors and shaft_angle,
+  // so position is tracked even while the axis is off.
+  M1.loopFOC();
+  M2.loopFOC();
+  M1.move(holdTarget(M1, target, idle));
+  M2.move(holdTarget(M2, target, idle));
+
+  // Time-based scheduling: the loop runs much faster while disabled, so loop
+  // counters don't map to a fixed time.
+  uint32_t now_ms = millis();
+  if (now_ms != last_ms) {
+    last_ms = now_ms;
+    looptime = micros() - t0;
+    slowTasks(now_ms);
+  }
+  loops++;
+  if (now_ms - rate_ms >= 1000) { loop_hz = loops; loops = 0; rate_ms = now_ms; }
 }
