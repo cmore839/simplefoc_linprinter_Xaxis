@@ -2,6 +2,14 @@
 
 #if defined(_STM32_DEF_)
 
+// The STM32 Arduino core changed enableTimerClock() from taking a
+// TIM_HandleTypeDef* to a TIM_TypeDef*. Pick whichever this core provides.
+template <typename H>
+static auto enableTimerClockCompat(H* h, int) -> decltype(enableTimerClock(h)) { enableTimerClock(h); }
+template <typename H>
+static auto enableTimerClockCompat(H* h, long) -> decltype(enableTimerClock(h->Instance)) { enableTimerClock(h->Instance); }
+
+
 /*
   HardwareEncoder(int cpr)
 */
@@ -67,7 +75,7 @@ void STM32HWEncoder::init() {
     encoder_config.IC2Filter = 0;
 
     encoder_handle.Instance = InstanceA; // e.g. TIM4;
-    enableTimerClock(&encoder_handle);
+    enableTimerClockCompat(&encoder_handle, 0);
 
     if (HAL_TIM_Encoder_Init(&encoder_handle, &encoder_config) != HAL_OK) {
         initialized = false;
