@@ -9,7 +9,6 @@
 #include "stm32g4xx_ll_rcc.h"
 #include "stm32g4xx_ll_bus.h"
 #include "common/foc_utils.h"
-#include "arm_math.h"
 
 CORDIC_HandleTypeDef thisCordic;
 
@@ -48,36 +47,36 @@ bool SimpleFOC_CORDIC_Config(void){
 
 
 
+// Wrap to [-PI, PI) and convert to q1.31 for the CORDIC.
+// Callers almost always pass [0, 2PI), so the fmodf (single precision; plain
+// fmod is double and runs in software on the M4F) is only hit for odd inputs.
+// The range is half-open because +PI would overflow q1.31.
+static inline int32_t angleToQ31(float a) {
+    if (a >= _2PI || a < -_2PI) a = fmodf(a, _2PI);
+    if (a >= _PI) a -= _2PI;
+    else if (a < -_PI) a += _2PI;
+    return (int32_t)(a * (2147483648.0f / _PI));
+}
+
+constexpr float Q31_TO_FLOAT = 1.0f / 2147483648.0f;
+
 float _sin(float a) {
-    a = fmod(a, _2PI);
-    if (a>_PI) a -= _2PI;
-    if (a<-_PI) a += _2PI;
-    CORDIC->WDATA = (q31_t)((a / _PI) * 0x80000000);
-    q31_t out_cos = (int32_t)CORDIC->RDATA; // read cosine result
-    q31_t out_sin = (int32_t)CORDIC->RDATA; // read sine result
-    return (float)out_sin / (float)0x80000000;
+    CORDIC->WDATA = angleToQ31(a);
+    (void)CORDIC->RDATA;                          // cosine result, discarded
+    return (float)(int32_t)CORDIC->RDATA * Q31_TO_FLOAT;
 }
 
 float _cos(float a) {
-    a = fmod(a, _2PI);
-    if (a>_PI) a -= _2PI;
-    if (a<-_PI) a += _2PI;    
-    CORDIC->WDATA = (q31_t)((a / _PI) * 0x80000000);
-    q31_t out_cos = (int32_t)CORDIC->RDATA; // read cosine result
-    q31_t out_sin = (int32_t)CORDIC->RDATA; // read sine result
-    return (float)out_cos / (float)0x80000000;
+    CORDIC->WDATA = angleToQ31(a);
+    float c = (float)(int32_t)CORDIC->RDATA * Q31_TO_FLOAT;
+    (void)CORDIC->RDATA;                          // sine result, must still be read
+    return c;
 }
 
 void _sincos(float a, float* s, float* c) {
-    a = fmod(a, _2PI);
-    if (a>_PI) a -= _2PI;
-    if (a<-_PI) a += _2PI;    
-    CORDIC->WDATA = (q31_t)((a / _PI) * 0x80000000);
-    q31_t out_cos = (int32_t)CORDIC->RDATA; // read cosine result
-    q31_t out_sin = (int32_t)CORDIC->RDATA; // read sine result
-    *c = (float)out_cos / (float)0x80000000;
-    *s = (float)out_sin / (float)0x80000000;
+    CORDIC->WDATA = angleToQ31(a);
+    *c = (float)(int32_t)CORDIC->RDATA * Q31_TO_FLOAT;
+    *s = (float)(int32_t)CORDIC->RDATA * Q31_TO_FLOAT;
 }
-
 
 #endif
